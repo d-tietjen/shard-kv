@@ -24,6 +24,7 @@ impl Cache {
         recipient: Peer,
         timeout: Duration,
     ) -> Result<Prepared, PrepareError> {
+        let lru_limits = self.inner.lru_limits;
         let prepare = || -> Result<(Credential, Readiness, u64), Error> {
             require_protected_process()?;
             if recipient.pid == 0 || recipient.pid == std::process::id() {
@@ -60,7 +61,7 @@ impl Cache {
                 engine_abi,
                 memory_policy: self.memory_policy(),
             };
-            let hash = authorization(&credential, &receipt)?;
+            let hash = authorization(&credential, &Offer::new(receipt, lru_limits))?;
             if header.state.load(Ordering::Acquire) != active {
                 return Err(Error::Inactive);
             }
@@ -79,6 +80,7 @@ impl Cache {
             Ok((credential, receipt, _)) => Ok(Prepared {
                 mapping: self.inner.mapping.clone(),
                 receipt,
+                lru_limits,
                 credential,
                 sent: false,
             }),
@@ -92,6 +94,7 @@ impl Cache {
 pub struct Prepared {
     pub(super) mapping: Arc<Mapping>,
     pub(super) receipt: Readiness,
+    pub(super) lru_limits: Option<LruLimits>,
     pub(super) credential: Credential,
     sent: bool,
 }
@@ -106,6 +109,11 @@ impl Prepared {
     /// Operation/recipient/generation-bound readiness, not a service commit.
     pub fn readiness(&self) -> Readiness {
         self.receipt
+    }
+    /// Return the original byte-budget profile retained by this preparation.
+    pub fn lru_options(&self) -> Option<LruOptions> {
+        self.lru_limits
+            .map(|limits| LruOptions::with_limits(self.receipt.options, limits))
     }
     /// Required virtual base, for custody diagnostics while A has no active Cache.
     pub fn mapping_address(&self) -> usize {
@@ -128,7 +136,7 @@ impl Prepared {
         transport::send(
             stream,
             self.mapping.file.as_raw_fd(),
-            &self.receipt,
+            &Offer::new(self.receipt, self.lru_limits),
             &self.credential,
         )
     }
@@ -139,7 +147,12 @@ impl Prepared {
         require_protected_process()?;
         let expected = (self.receipt.generation << 2) | PREPARED;
         let resumed = expected.checked_add(3).ok_or(Error::Limit)?;
-        let inner = Inner::new(self.mapping.clone(), self.receipt.options, resumed)?;
+        let inner = Inner::new(
+            self.mapping.clone(),
+            self.receipt.options,
+            self.lru_limits,
+            resumed,
+        )?;
         self.mapping
             .header()
             .state
@@ -155,6 +168,7 @@ impl Prepared {
 pub struct Staged {
     mapping: Arc<Mapping>,
     receipt: Readiness,
+    lru_limits: Option<LruLimits>,
 }
 impl Staged {
     /// Authenticate and stage the old owner's backing. No table traversal,
@@ -180,7 +194,7 @@ impl Staged {
     ///
     /// # Safety
     /// The deployment must establish that the two exact artifacts share the
-    /// Format 4 layout and semantics for this cache profile, including the native
+    /// native layout and semantics for this cache profile, including the native
     /// table, allocator and hashing. The supervisor must pin both artifacts and
     /// bind the source's kernel peer to the pinned source. Never source the pair
     /// from the socket or infer it from matching dimensions. The exclusive
@@ -204,16 +218,18 @@ impl Staged {
     ) -> Result<Self, Error> {
         require_protected_process()?;
         transport::authenticate(stream, owner)?;
-        let (fd, receipt, credential) = transport::receive(stream)?;
-        Self::attach(fd, receipt, &credential, source)
+        let (fd, offer, credential) = transport::receive(stream)?;
+        Self::attach(fd, offer, &credential, source)
     }
     pub(super) fn attach(
         fd: OwnedFd,
-        receipt: Readiness,
+        offer: impl Into<Offer>,
         credential: &[u8],
         source: EngineBuildDigest,
     ) -> Result<Self, Error> {
         require_protected_process()?;
+        let offer = offer.into();
+        let (receipt, lru_limits) = offer.parts()?;
         if receipt.recipient != Peer::current() {
             return Err(Error::Unauthorized);
         }
@@ -221,7 +237,7 @@ impl Staged {
         if receipt.engine_abi != source.0 {
             return Err(Error::Profile);
         }
-        let geometry = receipt.options.geometry()?;
+        let geometry = receipt.options.geometry_for(lru_limits)?;
         let address = usize::try_from(receipt.mapping_address).map_err(|_| Error::Profile)?;
         if address == 0 || address & 4095 != 0 || address.checked_add(geometry.len).is_none() {
             return Err(Error::Profile);
@@ -245,17 +261,21 @@ impl Staged {
                 address,
                 receipt.memory_policy,
             )?),
-            receipt,
+            offer,
             credential,
         )
     }
     pub(super) fn validate(
         mapping: Arc<Mapping>,
-        receipt: Readiness,
+        offer: impl Into<Offer>,
         credential: &[u8],
     ) -> Result<Self, Error> {
-        if !compatible(&mapping, &receipt)
-            || mapping.identity(receipt.options.geometry()?.stride)? != receipt.backing
+        let offer = offer.into();
+        let (receipt, lru_limits) = offer.parts()?;
+        let geometry = receipt.options.geometry_for(lru_limits)?;
+        if !compatible(&mapping, &receipt, lru_limits)
+            || mapping.len != geometry.len
+            || mapping.identity(geometry.stride)? != receipt.backing
         {
             return Err(Error::Profile);
         }
@@ -277,7 +297,7 @@ impl Staged {
         {
             *bytes = word.load(Ordering::Relaxed).to_le_bytes();
         }
-        authorization_mac(credential, &receipt)?
+        authorization_mac(credential, &offer)?
             .verify_slice(&expected_mac)
             .map_err(|_| Error::Unauthorized)?;
         // Pin only authenticated backing, and before a recipient can announce
@@ -286,11 +306,20 @@ impl Staged {
         if header.state.load(Ordering::Acquire) != expected {
             return Err(Error::Inactive);
         }
-        Ok(Self { mapping, receipt })
+        Ok(Self {
+            mapping,
+            receipt,
+            lru_limits,
+        })
     }
     /// Independently checked readiness, still without entry APIs.
     pub fn readiness(&self) -> Readiness {
         self.receipt
+    }
+    /// Return the independently authenticated byte-budget profile.
+    pub fn lru_options(&self) -> Option<LruOptions> {
+        self.lru_limits
+            .map(|limits| LruOptions::with_limits(self.receipt.options, limits))
     }
     /// Required local mapping base; ordinary payload and native index pointers match A.
     pub fn mapping_address(&self) -> usize {
@@ -337,7 +366,12 @@ impl Staged {
             .checked_mul(4)
             .filter(|n| *n != 0)
             .ok_or(Error::Limit)?;
-        let inner = Inner::new(self.mapping.clone(), self.receipt.options, active)?;
+        let inner = Inner::new(
+            self.mapping.clone(),
+            self.receipt.options,
+            self.lru_limits,
+            active,
+        )?;
         self.mapping
             .header()
             .state

@@ -28,7 +28,7 @@ fn prepare(cache: Cache) -> Prepared {
 fn candidate(p: &Prepared) -> Readiness {
     let mut receipt = p.receipt;
     receipt.recipient = Peer::current();
-    let hash = authorization(&p.credential, &receipt).expect("digest");
+    let hash = authorization(&p.credential, &Offer::new(receipt, p.lru_limits)).expect("digest");
     for (word, bytes) in p
         .mapping
         .header()
@@ -42,7 +42,12 @@ fn candidate(p: &Prepared) -> Readiness {
 }
 fn staged(p: &Prepared) -> Staged {
     let receipt = candidate(p);
-    Staged::validate(p.mapping.clone(), receipt, &p.credential).expect("stage exact engine")
+    Staged::validate(
+        p.mapping.clone(),
+        Offer::new(receipt, p.lru_limits),
+        &p.credential,
+    )
+    .expect("stage exact engine")
 }
 
 #[test]
@@ -199,6 +204,223 @@ fn prefix_visit_selects_live_rows_after_activation() {
             .expect("other namespace"),
         b"other"
     );
+}
+
+/// A donor's recent writes determine the successor's first eviction.
+#[test]
+fn lru_retains_shared_budget_order_and_live_payload_identity() {
+    let profile = LruOptions {
+        slots: options(8),
+        memory_limit_bytes: 72,
+        payload_capacity_bytes: 512,
+    };
+    let cache = Cache::create_lru(profile).expect("create");
+    cache
+        .insert(b"org/a/1", &[1; 24], None)
+        .expect("first namespace");
+    cache
+        .insert(b"org/b/1", &[2; 24], None)
+        .expect("second namespace");
+    cache
+        .insert(b"org/a/1", &[3; 24], None)
+        .expect("touch first");
+    cache
+        .insert(b"x", b"x", Some(Duration::ZERO))
+        .expect("expired");
+    let saved = cache.get(b"org/a/1").expect("lookup").expect("live");
+    let ptr = saved.as_ptr() as usize;
+    let offsets = cache.value_offsets(&saved).expect("mapped offsets");
+    drop(saved);
+    let identity = cache.identity().expect("mapping identity");
+    let prepared = prepare(cache);
+    assert_eq!(prepared.lru_options(), Some(profile));
+    let recipient = staged(&prepared);
+    assert_eq!(recipient.lru_options(), Some(profile));
+    let resumed = recipient
+        .activate(prepared.receipt.operation)
+        .expect("activate");
+    drop(prepared);
+
+    resumed
+        .insert(b"org/a/2", &[4; 24], None)
+        .expect("shared pressure");
+    assert!(resumed.get(b"org/b/1").expect("lookup").is_none());
+    assert!(resumed.get(b"x").expect("lookup").is_none());
+    let saved = resumed.get(b"org/a/1").expect("lookup").expect("live");
+    assert_eq!(&*saved, &[3; 24]);
+    assert_eq!(saved.as_ptr() as usize, ptr);
+    assert_eq!(
+        resumed.value_offsets(&saved).expect("mapped offsets"),
+        offsets
+    );
+    assert_eq!(resumed.identity().expect("mapping identity"), identity);
+}
+
+/// Physical refusal preserves existing data before applying logical eviction.
+#[test]
+fn lru_refused_growth_preserves_the_original_value_and_can_retry() {
+    let mut slots = options(4);
+    slots.max_key_bytes = 4;
+    slots.max_value_bytes = 60;
+    let cache = Cache::create_lru(LruOptions {
+        slots,
+        memory_limit_bytes: 64,
+        payload_capacity_bytes: 64,
+    })
+    .expect("create");
+    cache.insert(b"a", &[1; 8], None).expect("first allocation");
+    cache
+        .insert(b"b", &[2; 15], None)
+        .expect("second allocation");
+    assert!(matches!(
+        cache.insert(b"a", &[3; 47], None),
+        Err(Error::Capacity)
+    ));
+    {
+        let first = cache.get(b"a").expect("lookup").expect("unchanged");
+        assert_eq!(&*first, &[1; 8]);
+    }
+    assert!(cache.remove(b"b").expect("release second extent"));
+    cache
+        .insert(b"a", &[3; 47], None)
+        .expect("retry after coalescence");
+    assert_eq!(
+        &*cache.get(b"a").expect("lookup").expect("updated"),
+        &[3; 47]
+    );
+}
+
+/// A live value larger than the hysteresis target survives its own insertion.
+#[test]
+fn lru_conditional_insert_has_one_winner_under_byte_pressure() {
+    let mut slots = options(4);
+    slots.max_value_bytes = 4_000;
+    let cache = Cache::create_lru(LruOptions {
+        slots,
+        memory_limit_bytes: 4_097,
+        payload_capacity_bytes: 8_192,
+    })
+    .expect("create");
+    cache.insert(b"a", &[0; 299], None).expect("warm row");
+
+    let start = Barrier::new(2);
+    let attempt = |value: u8| {
+        start.wait();
+        cache
+            .insert_if_absent(b"b", &[value; 3_999], None)
+            .expect("conditional insert")
+    };
+    let [first, second] = thread::scope(|scope| {
+        let first = scope.spawn(|| attempt(1));
+        let second = scope.spawn(|| attempt(2));
+        [
+            first.join().expect("first writer"),
+            second.join().expect("second writer"),
+        ]
+    });
+    assert_ne!(first, second);
+    assert!(cache.get(b"a").expect("look up older row").is_none());
+    let winner = cache.get(b"b").expect("look up winner").expect("live");
+    assert_eq!(&*winner, &[if first { 1 } else { 2 }; 3_999]);
+}
+
+/// A payload miss reclaims expired rows even before the slot quota is full.
+#[test]
+fn lru_reclaims_expired_payloads_on_allocation_miss() {
+    let mut slots = options(4);
+    slots.max_key_bytes = 1;
+    slots.max_value_bytes = 63;
+    let cache = Cache::create_lru(LruOptions {
+        slots,
+        memory_limit_bytes: 64,
+        payload_capacity_bytes: 64,
+    })
+    .expect("create");
+
+    cache
+        .insert(b"a", &[0; 63], Some(Duration::ZERO))
+        .expect("fill arena with an expired row");
+    cache.insert(b"b", b"x", None).expect("reclaim expired row");
+    assert!(cache.get(b"a").expect("look up expired row").is_none());
+    assert!(cache.remove(b"b").expect("release live row"));
+
+    cache
+        .insert(b"a", &[0; 47], Some(Duration::ZERO))
+        .expect("seed an expired row that must grow");
+    assert!(
+        cache
+            .insert_if_absent(b"a", &[1; 63], None)
+            .expect("retry growth after reaping the old row")
+    );
+    let value = cache.get(b"a").expect("look up replacement").expect("live");
+    assert_eq!(&*value, &[1; 63]);
+}
+
+/// Empty slices can share a payload address or begin at the map's end.
+#[test]
+fn lru_empty_values_report_their_exact_backing_offsets() {
+    let mut slots = options(3);
+    slots.max_key_bytes = 16;
+    slots.max_value_bytes = 16;
+    let cache = Cache::create_lru(LruOptions {
+        slots,
+        memory_limit_bytes: 32,
+        payload_capacity_bytes: 32,
+    })
+    .expect("create");
+    let offsets_of = |key: &[u8]| {
+        let value = cache.get(key).expect("look up row").expect("live");
+        assert!(value.is_empty());
+        cache.value_offsets(&value).expect("backing offsets")
+    };
+
+    cache.insert(b"12345678", b"", None).expect("first extent");
+    cache.insert(b"", b"", None).expect("adjacent extent");
+    cache
+        .insert(b"123456789abcdefg", b"", None)
+        .expect("last extent");
+
+    let (first_slot, first_payload) = offsets_of(b"12345678");
+    let (second_slot, second_payload) = offsets_of(b"");
+    assert_eq!(first_payload, second_payload);
+    assert_eq!(
+        second_slot,
+        first_slot + cache.identity().expect("identity").slot_stride
+    );
+    let (_, last_payload) = offsets_of(b"123456789abcdefg");
+    assert_eq!(last_payload, cache.identity().expect("identity").bytes);
+}
+
+/// The v4 wire and authenticated v5 profile remain distinct and exact.
+#[test]
+fn lru_offer_binds_its_byte_profile_without_changing_fixed_readiness() {
+    let fixed = prepare(Cache::create(options(4)).expect("fixed cache"));
+    assert_eq!(
+        serde_json::to_vec(&Offer::from(fixed.receipt)).expect("fixed offer"),
+        serde_json::to_vec(&fixed.receipt).expect("original v4 receipt")
+    );
+    let cache = Cache::create_lru(LruOptions {
+        slots: options(4),
+        memory_limit_bytes: 192,
+        payload_capacity_bytes: 256,
+    })
+    .expect("LRU cache");
+    let prepared = prepare(cache);
+    let receipt = candidate(&prepared);
+    let mut limits = prepared.lru_limits.expect("profile");
+    let bytes = serde_json::to_vec(&Offer::new(receipt, Some(limits))).expect("LRU offer");
+    assert!(serde_json::from_slice::<Readiness>(&bytes).is_err());
+    let decoded = serde_json::from_slice::<Offer>(&bytes).expect("decode LRU offer");
+    assert_eq!(decoded.parts().expect("profile"), (receipt, Some(limits)));
+    limits.memory_limit_bytes -= 1;
+    assert!(matches!(
+        Staged::validate(
+            prepared.mapping.clone(),
+            Offer::new(receipt, Some(limits)),
+            &prepared.credential
+        ),
+        Err(Error::Profile)
+    ));
 }
 
 #[test]

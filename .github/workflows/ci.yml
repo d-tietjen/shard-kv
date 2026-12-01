@@ -60,6 +60,7 @@ jobs:
         run: |
           cargo test --locked -p shardmap --features succession
           cargo test --locked -p shardmap --features succession,unsafe
+          cargo test --locked -p shardmap --features codec,succession --test retained_typed_handoff
           python3 scripts/prove-cache-succession.py /tmp/cache-succession-evidence
           python3 scripts/prove-cache-security.py /tmp/cache-security-evidence
       - name: qualify cache transfer from the Format 4 predecessor

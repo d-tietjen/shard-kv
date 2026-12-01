@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.12.0 - Unreleased
+
+### Added
+
+- Opt-in Format 5 succession with variable-size retained payloads, a shared
+  striped byte-budget LRU, and typed namespace views. Conditional writes,
+  expiry, and namespace scans operate on the retained backing. The fixed-slot
+  Format 4 profile retains its wire representation and authorization domain
+  (EDEN-4055).
+
 ## 0.11.0 - Unreleased
 
 ### Added

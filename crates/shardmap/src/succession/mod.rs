@@ -12,6 +12,7 @@ mod transport;
 pub use lifecycle::{Prepared, Staged};
 pub use native::Value;
 use native::*;
+mod arena;
 
 use std::fs::File;
 use std::io;
@@ -29,6 +30,7 @@ use zeroize::Zeroizing;
 
 const MAGIC: u64 = 0x534d_4150_5355_4331;
 const LAYOUT: u64 = 4;
+const LRU_LAYOUT: u64 = 5;
 const ARENA: usize = 4096;
 const SLOT_HEADER: usize = 8;
 const MAX_BACKING: usize = 1 << 30;
@@ -60,7 +62,7 @@ pub enum Error {
     /// A recipient, credential, operation, or generation does not match.
     #[error("succession authorization failed")]
     Unauthorized,
-    /// No free or expired slot remains; live entries are never implicitly evicted.
+    /// The configured slot or payload backing cannot admit a write.
     #[error("succession cache is at its configured capacity")]
     Capacity,
     /// A key, value, deadline, or generation exceeds the supported bounds.
@@ -153,8 +155,8 @@ impl Deref for Credential {
     }
 }
 
-/// Explicit fixed-capacity profile. No Redis, vector, overflow, persistence,
-/// eviction, or generic Rust object state is accepted by this API.
+/// Slot quotas, entry bounds, and default expiry for the retained point cache.
+/// On their own these options select fixed slots without eviction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Options {
     /// Total slot budget, divided into fixed shard quotas. A full routed shard
@@ -166,6 +168,49 @@ pub struct Options {
     pub max_value_bytes: u32,
     /// Default TTL in milliseconds; `None` means no expiration.
     pub default_ttl_ms: Option<u64>,
+}
+
+/// Bounded variable-size payload backing with a shared, striped LRU budget.
+///
+/// Each stripe has its own logical byte limit, slot quota, and mapped payload
+/// range. Namespaces using this cache share those budgets and eviction order.
+/// Successful writes refresh recency. Point reads leave recency unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LruOptions {
+    /// Index slots, per-entry size limits, and default TTL.
+    pub slots: Options,
+    /// Logical key and value byte budget, divided and rounded up per stripe.
+    pub memory_limit_bytes: u64,
+    /// Payload reservation with update headroom, divided and rounded up to
+    /// eight-byte units per stripe.
+    pub payload_capacity_bytes: u64,
+}
+
+/// Format 5 reservation and eviction limits carried with authenticated readiness.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct LruLimits {
+    memory_limit_bytes: u64,
+    payload_capacity_bytes: u64,
+}
+
+impl LruOptions {
+    /// Build public options from the original point bounds and LRU limits.
+    fn with_limits(slots: Options, limits: LruLimits) -> Self {
+        Self {
+            slots,
+            memory_limit_bytes: limits.memory_limit_bytes,
+            payload_capacity_bytes: limits.payload_capacity_bytes,
+        }
+    }
+
+    /// Return the additional data authenticated by Format 5.
+    fn limits(self) -> LruLimits {
+        LruLimits {
+            memory_limit_bytes: self.memory_limit_bytes,
+            payload_capacity_bytes: self.payload_capacity_bytes,
+        }
+    }
 }
 
 /// Caller-assigned service-wide upgrade operation identity.
@@ -240,7 +285,7 @@ pub struct Identity {
     pub bytes: u64,
     /// Index and payload arena starts here in the same backing object.
     pub arena_offset: u64,
-    /// Fixed allocation per index slot, including key/value reservation.
+    /// Fixed allocation per index slot. Format 5 payloads use a separate arena.
     pub slot_stride: u64,
 }
 
@@ -256,7 +301,7 @@ pub struct Readiness {
     pub generation: u64,
     /// Existing backing identity.
     pub backing: Identity,
-    /// Exact supported cache profile.
+    /// Cache slot, entry size, and default TTL bounds.
     pub options: Options,
     /// Required virtual address; attachment refuses rather than replacing a mapping.
     pub mapping_address: u64,
@@ -265,6 +310,53 @@ pub struct Readiness {
     pub engine_abi: [u8; 32],
     /// Both owners must establish this exact residency policy before readiness.
     pub memory_policy: MemoryPolicy,
+}
+
+/// Private transfer envelope. The fixed profile serializes as the original
+/// Format 4 receipt, while Format 5 authenticates its additional byte bounds.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+enum Offer {
+    Lru {
+        format: u64,
+        limits: LruLimits,
+        readiness: Readiness,
+    },
+    Fixed(Readiness),
+}
+
+impl Offer {
+    /// Select the wire shape from the active backing's profile.
+    fn new(readiness: Readiness, limits: Option<LruLimits>) -> Self {
+        match limits {
+            Some(limits) => Self::Lru {
+                format: LRU_LAYOUT,
+                limits,
+                readiness,
+            },
+            None => Self::Fixed(readiness),
+        }
+    }
+
+    /// Read the common fields and validate the profile discriminator.
+    fn parts(self) -> Result<(Readiness, Option<LruLimits>), Error> {
+        match self {
+            Self::Fixed(readiness) => Ok((readiness, None)),
+            Self::Lru {
+                format: LRU_LAYOUT,
+                limits,
+                readiness,
+            } => Ok((readiness, Some(limits))),
+            Self::Lru { .. } => Err(Error::Profile),
+        }
+    }
+}
+
+impl From<Readiness> for Offer {
+    /// Wrap the original fixed profile without changing its wire representation.
+    fn from(readiness: Readiness) -> Self {
+        Self::Fixed(readiness)
+    }
 }
 
 /// Cloneable active cache handle. Cloning shares the same cache. Preparation
@@ -294,18 +386,21 @@ pub struct PrepareError {
     pub cache: Cache,
 }
 
-fn authorization_mac(credential: &[u8], receipt: &Readiness) -> Result<Hmac<Sha256>, Error> {
+fn authorization_mac(credential: &[u8], offer: &Offer) -> Result<Hmac<Sha256>, Error> {
     if credential.len() != 32 {
         return Err(Error::Unauthorized);
     }
     let mut mac = Hmac::<Sha256>::new_from_slice(credential).map_err(|_| Error::Unauthorized)?;
-    mac.update(b"shardmap-succession-v4");
-    mac.update(&serde_json::to_vec(receipt).map_err(io::Error::other)?);
+    mac.update(match offer {
+        Offer::Fixed(_) => b"shardmap-succession-v4",
+        Offer::Lru { .. } => b"shardmap-succession-v5",
+    });
+    mac.update(&serde_json::to_vec(offer).map_err(io::Error::other)?);
     Ok(mac)
 }
 
-fn authorization(credential: &[u8], receipt: &Readiness) -> Result<[u8; 32], Error> {
-    Ok(authorization_mac(credential, receipt)?
+fn authorization(credential: &[u8], offer: &Offer) -> Result<[u8; 32], Error> {
+    Ok(authorization_mac(credential, offer)?
         .finalize()
         .into_bytes()
         .into())
