@@ -226,6 +226,11 @@ name = "redis_compat_differential_test"
 path = "tests/redis_compat_differential_test.rs"
 required-features = ["redis-server"]
 
+[[test]]
+name = "retained_typed_handoff"
+path = "tests/retained_typed_handoff.rs"
+required-features = ["codec", "succession"]
+
 [[example]]
 name = "cache_succession"
 required-features = ["succession"]

@@ -1,6 +1,7 @@
 //! Fixed-address, native Swiss-table backing and ordinary sharded point operations.
 //! Only the lifecycle module inspects ownership state. Tables and payloads stay
 //! in the mapping; cache-padded reader-biased locks are recreated per owner.
+use super::arena::{ALIGN, Arena, Extent};
 use super::*;
 use allocator_api2::alloc::{AllocError, Allocator};
 use crossbeam_utils::CachePadded;
@@ -12,6 +13,9 @@ use std::ptr::NonNull;
 use std::sync::atomic::AtomicBool;
 
 include!(concat!(env!("OUT_DIR"), "/succession_abi.rs"));
+mod lru;
+
+use lru::{LruAccess, LruSlot, LruState};
 
 pub(super) const MAX_SHARDS: usize = 64;
 const DATA: usize = 16 * 1024;
@@ -26,20 +30,37 @@ pub(super) struct Geometry {
     pub index_bytes: usize,
     pub block_bytes: usize,
     pub len: usize,
+    lru: Option<LruGeometry>,
 }
+
+/// Checked byte budgets and relative offsets in each variable-payload block.
+#[derive(Clone, Copy)]
+struct LruGeometry {
+    state_offset: usize,
+    payload_offset: usize,
+    payload_bytes: usize,
+    memory_limit: usize,
+}
+
 impl Options {
-    pub(super) fn geometry(self) -> Result<Geometry, Error> {
+    /// Derive the complete map geometry before mapping or accessing native data.
+    pub(super) fn geometry_for(self, limits: Option<LruLimits>) -> Result<Geometry, Error> {
         if self.capacity == 0 || self.max_key_bytes == 0 || self.max_value_bytes == 0 {
             return Err(Error::Profile);
         }
         let shards = if self.capacity >= 256 { MAX_SHARDS } else { 1 };
         let quota = (self.capacity as usize).div_ceil(shards);
-        let stride = SLOT_HEADER
-            .checked_add(self.max_key_bytes as usize)
-            .and_then(|n| n.checked_add(self.max_value_bytes as usize))
-            .and_then(|n| n.checked_add(7))
-            .map(|n| n & !7)
+        let entry_bytes = (self.max_key_bytes as usize)
+            .checked_add(self.max_value_bytes as usize)
             .ok_or(Error::Limit)?;
+        let stride = if limits.is_some() {
+            size_of::<LruSlot>()
+        } else {
+            entry_bytes
+                .checked_add(SLOT_HEADER)
+                .and_then(|n| n.checked_next_multiple_of(ALIGN))
+                .ok_or(Error::Limit)?
+        };
         // Keep occupancy <= half the table's insertion capacity. hashbrown can
         // then clean tombstones in place during churn without allocator growth.
         let reserve = quota.checked_mul(2).ok_or(Error::Limit)?;
@@ -54,12 +75,39 @@ impl Options {
             .and_then(|n| n.checked_add(127))
             .map(|n| n & !63)
             .ok_or(Error::Limit)?;
-        let block_bytes = stride
+        let slots_end = stride
             .checked_mul(quota)
             .and_then(|n| n.checked_add(index_bytes))
-            .and_then(|n| n.checked_add(63))
-            .map(|n| n & !63)
             .ok_or(Error::Limit)?;
+        let mut block_end = slots_end;
+        let lru = if let Some(limits) = limits {
+            let memory_limit = usize::try_from(limits.memory_limit_bytes)
+                .map_err(|_| Error::Limit)?
+                .div_ceil(shards);
+            let payload_bytes = usize::try_from(limits.payload_capacity_bytes)
+                .map_err(|_| Error::Limit)?
+                .div_ceil(shards)
+                .checked_next_multiple_of(ALIGN)
+                .ok_or(Error::Limit)?;
+            if memory_limit == 0 || payload_bytes < memory_limit.max(entry_bytes).max(ALIGN) {
+                return Err(Error::Profile);
+            }
+            let payload_offset = slots_end
+                .checked_add(size_of::<LruState>())
+                .ok_or(Error::Limit)?;
+            block_end = payload_offset
+                .checked_add(payload_bytes)
+                .ok_or(Error::Limit)?;
+            Some(LruGeometry {
+                state_offset: slots_end,
+                payload_offset,
+                payload_bytes,
+                memory_limit,
+            })
+        } else {
+            None
+        };
+        let block_bytes = block_end.checked_next_multiple_of(64).ok_or(Error::Limit)?;
         let len = block_bytes
             .checked_mul(shards)
             .and_then(|n| n.checked_add(DATA))
@@ -72,6 +120,7 @@ impl Options {
             index_bytes,
             block_bytes,
             len,
+            lru,
         })
     }
 }
@@ -168,6 +217,8 @@ struct Stripe {
     quota: u32,
 }
 const _: () = assert!(size_of::<Header>() <= ARENA);
+const _: () = assert!(size_of::<Header>().is_multiple_of(align_of::<LruLimits>()));
+const _: () = assert!(size_of::<Header>() + size_of::<LruLimits>() <= ARENA);
 const _: () = assert!(ARENA + MAX_SHARDS * size_of::<Stripe>() <= DATA);
 
 /// Owned memfd mapping. Native table Drop must never free another process's data.
@@ -248,6 +299,19 @@ impl Mapping {
         // immutable after creation, with only atomic control words changing.
         unsafe { &*self.ptr.as_ptr().cast::<Header>() }
     }
+
+    /// Read the immutable Format 5 extension after validating the layout.
+    fn lru_limits(&self) -> LruLimits {
+        // SAFETY: validated map length and compile-time alignment of the
+        // integer-only extension. Only the creator writes it before exposure.
+        unsafe {
+            self.ptr
+                .as_ptr()
+                .add(size_of::<Header>())
+                .cast::<LruLimits>()
+                .read()
+        }
+    }
     pub fn identity(&self, stride: usize) -> Result<Identity, Error> {
         use std::os::unix::fs::MetadataExt;
         let m = self.file.metadata()?;
@@ -290,13 +354,19 @@ pub(super) struct Inner {
     pub options: Options,
     pub geometry: Geometry,
     pub generation: u64,
+    pub lru_limits: Option<LruLimits>,
     locks: [CachePadded<RwLock<StripePointer>>; MAX_SHARDS],
     hash: ahash::RandomState,
 }
 impl Inner {
-    pub fn new(mapping: Arc<Mapping>, options: Options, generation: u64) -> Result<Self, Error> {
+    pub fn new(
+        mapping: Arc<Mapping>,
+        options: Options,
+        lru_limits: Option<LruLimits>,
+        generation: u64,
+    ) -> Result<Self, Error> {
         let seeds = mapping.header().seeds;
-        let geometry = options.geometry()?;
+        let geometry = options.geometry_for(lru_limits)?;
         Ok(Self {
             locks: std::array::from_fn(|i| {
                 CachePadded::new(RwLock::new(StripePointer(mapping.stripe(i))))
@@ -305,6 +375,7 @@ impl Inner {
             options,
             geometry,
             generation,
+            lru_limits,
             hash: ahash::RandomState::with_seeds(seeds[0], seeds[1], seeds[2], seeds[3]),
         })
     }
@@ -325,6 +396,7 @@ impl Inner {
             + self.geometry.index_bytes
             + slot as usize * self.geometry.stride
     }
+
     fn release(&self, shard: usize, state: &mut Stripe, slot: u32) {
         let offset = self.slot_offset(shard, slot);
         // SAFETY: exclusively locked, valid slot removed from the table. The
@@ -356,8 +428,33 @@ impl Cache {
         options: Options,
         memory_policy: MemoryPolicy,
     ) -> Result<Self, Error> {
+        Self::create_profile(options, None, memory_policy)
+    }
+
+    /// Create the variable-payload retained LRU profile before warming it.
+    ///
+    /// The byte budget is divided across the same routed stripes as the
+    /// slot quota. Physical slot or contiguous extent exhaustion can refuse
+    /// a write independently of the logical byte limit.
+    ///
+    /// # Errors
+    /// Refuses invalid geometry, missing process protection, and mapping errors.
+    pub fn create_lru(options: LruOptions) -> Result<Self, Error> {
+        Self::create_profile(
+            options.slots,
+            Some(options.limits()),
+            MemoryPolicy::Pageable,
+        )
+    }
+
+    /// Initialize the selected validated layout with the existing mapped table.
+    fn create_profile(
+        options: Options,
+        lru_limits: Option<LruLimits>,
+        memory_policy: MemoryPolicy,
+    ) -> Result<Self, Error> {
         require_protected_process()?;
-        let geometry = options.geometry()?;
+        let geometry = options.geometry_for(lru_limits)?;
         // SAFETY: static C name and supported flags, descriptor checked below.
         let fd = unsafe {
             libc::memfd_create(
@@ -390,7 +487,11 @@ impl Cache {
         getrandom::fill(&mut random).map_err(|e| io::Error::other(e.to_string()))?;
         let header = Header {
             magic: MAGIC,
-            layout: LAYOUT,
+            layout: if lru_limits.is_some() {
+                LRU_LAYOUT
+            } else {
+                LAYOUT
+            },
             store: random[..16].try_into().map_err(|_| Error::Profile)?,
             options: options.into(),
             memory_policy: memory_policy as u64,
@@ -411,6 +512,14 @@ impl Cache {
         // SAFETY: unexposed newly zeroed mapping, aligned prefix fits in ARENA.
         unsafe {
             mapping.ptr.as_ptr().cast::<Header>().write(header);
+            if let Some(limits) = lru_limits {
+                mapping
+                    .ptr
+                    .as_ptr()
+                    .add(size_of::<Header>())
+                    .cast::<LruLimits>()
+                    .write(limits);
+            }
         }
         for shard in 0..geometry.shards {
             let start = DATA + shard * geometry.block_bytes;
@@ -447,9 +556,12 @@ impl Cache {
                     quota: quota as u32,
                 });
             }
+            if let Some(lru) = geometry.lru {
+                lru::initialize(&mapping, start, lru)?;
+            }
         }
         Ok(Self {
-            inner: Arc::new(Inner::new(mapping, options, 4)?),
+            inner: Arc::new(Inner::new(mapping, options, lru_limits, 4)?),
         })
     }
     /// Stable retained backing identity; no entry operation or ownership check.
@@ -463,6 +575,13 @@ impl Cache {
     /// Bounded profile, including the total slot budget split across shards.
     pub fn options(&self) -> Options {
         self.inner.options
+    }
+
+    /// Return the authenticated byte limits for a variable-payload cache.
+    pub fn lru_options(&self) -> Option<LruOptions> {
+        self.inner
+            .lru_limits
+            .map(|limits| LruOptions::with_limits(self.options(), limits))
     }
     /// Authenticated cache residency contract; does not consult ownership state.
     pub fn memory_policy(&self) -> MemoryPolicy {
@@ -482,29 +601,26 @@ impl Cache {
     /// Explicitly inspect (slot offset, payload offset) for a borrowed value.
     /// Refuses a value from another cache. This diagnostic does not run in GET.
     pub fn value_offsets(&self, value: &Value<'_>) -> Result<(u64, u64), Error> {
-        let offset = (value.as_ptr() as usize)
-            .checked_sub(self.mapping_address())
-            .ok_or(Error::Profile)?;
-        let slot = offset
-            .checked_sub(SLOT_HEADER + self.inner.options.max_key_bytes as usize)
-            .ok_or(Error::Profile)?;
-        let relative = slot.checked_sub(DATA).ok_or(Error::Profile)?;
-        let shard = relative / self.inner.geometry.block_bytes;
-        let in_block = relative % self.inner.geometry.block_bytes;
-        let in_slots = in_block
-            .checked_sub(self.inner.geometry.index_bytes)
-            .ok_or(Error::Profile)?;
-        if !in_slots.is_multiple_of(self.inner.geometry.stride)
-            || self
-                .shard_capacity(shard)
-                .is_none_or(|quota| in_slots / self.inner.geometry.stride >= quota)
-            || offset
-                .checked_add(value.len())
-                .is_none_or(|end| end > self.inner.mapping.len)
+        let shard = value.shard as usize;
+        if self
+            .shard_capacity(shard)
+            .is_none_or(|quota| value.slot as usize >= quota)
+            || value._guard.0 != self.inner.mapping.stripe(shard)
         {
             return Err(Error::Profile);
         }
-        Ok((slot as u64, offset as u64))
+        let payload = (value.as_ptr() as usize)
+            .checked_sub(self.mapping_address())
+            .filter(|offset| {
+                offset
+                    .checked_add(value.len())
+                    .is_some_and(|end| end <= self.inner.mapping.len)
+            })
+            .ok_or(Error::Profile)?;
+        Ok((
+            self.inner.slot_offset(shard, value.slot) as u64,
+            payload as u64,
+        ))
     }
     /// Borrow directly under one reader-biased shard lock. No admission, epoch,
     /// capability, global lock or IPC work is added to this ordinary operation.
@@ -531,20 +647,78 @@ impl Cache {
             return Ok(None);
         }
         let bytes = self.inner.mapping.bytes(row.value, row.value_len);
+        let slot = row.slot;
         Ok(Some(Value {
             _guard: guard,
             bytes,
+            shard: shard as u32,
+            slot,
         }))
     }
-    /// Insert/update within one shard's fixed quota. Full shards may reclaim
-    /// expired entries; live entries are not evicted or moved between shards.
+
+    /// Visit live entries whose encoded keys start with `prefix`.
+    ///
+    /// The scan evaluates expiry at its start and passes the absolute Unix-ms
+    /// deadline, or `None` for a non-expiring entry. Return false to stop.
+    /// Keys and payloads borrow the mapping under a shard read lock, so the
+    /// visitor must avoid reentering the cache. Use application-level
+    /// quiescence when the scan must observe a consistent state across shards.
+    pub fn visit_prefix(
+        &self,
+        prefix: &[u8],
+        mut visitor: impl FnMut(&[u8], &[u8], Option<u64>) -> bool,
+    ) {
+        let now = crate::storage::ttl_now_millis();
+        for lock in &self.inner.locks[..self.inner.geometry.shards] {
+            let guard = lock.read();
+            // SAFETY: the shard read guard pins its native table and payloads.
+            let state = unsafe { &*guard.0 };
+            for row in state.table.iter() {
+                let key = self.inner.mapping.bytes(row.key, row.key_len);
+                if !key.starts_with(prefix) || row.deadline.is_some_and(|deadline| deadline <= now)
+                {
+                    continue;
+                }
+                let value = self.inner.mapping.bytes(row.value, row.value_len);
+                if !visitor(key, value, row.deadline) {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Insert or update within one shard's configured slot and byte bounds.
+    /// The LRU profile applies its shared byte policy on successful writes.
     /// TTL follows the ordinary engine's cached Unix-ms clock; None uses default.
     pub fn insert(&self, key: &[u8], value: &[u8], ttl: Option<Duration>) -> Result<(), Error> {
-        if key.len() > self.inner.options.max_key_bytes as usize
-            || value.len() > self.inner.options.max_value_bytes as usize
-        {
-            return Err(Error::Limit);
-        }
+        self.insert_point::<false>(key, value, ttl).map(|_| ())
+    }
+
+    /// Insert a key only when it is absent or expired under the shard's write lock.
+    ///
+    /// Returns true when this call stored the value. A live key retains its
+    /// value and expiration and returns false. The configured default TTL
+    /// applies when `ttl` is omitted.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid key, value or TTL bound, or when the
+    /// routed shard has no space for a new key.
+    pub fn insert_if_absent(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        ttl: Option<Duration>,
+    ) -> Result<bool, Error> {
+        self.insert_point::<true>(key, value, ttl)
+    }
+
+    /// Resolve the raw API's relative TTL and default before writing.
+    fn insert_point<const ONLY_IF_ABSENT: bool>(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        ttl: Option<Duration>,
+    ) -> Result<bool, Error> {
         let ttl = ttl
             .map(|ttl| u64::try_from(ttl.as_millis()).map_err(|_| Error::Limit))
             .transpose()?
@@ -556,14 +730,62 @@ impl Cache {
                     .ok_or(Error::Limit)
             })
             .transpose()?;
+        self.write_point::<ONLY_IF_ABSENT>(key, value, deadline)
+    }
+
+    /// Write a typed value with the facade's already-resolved absolute expiry.
+    #[cfg(feature = "codec")]
+    pub(crate) fn insert_with_deadline(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        deadline: Option<u64>,
+    ) -> Result<(), Error> {
+        self.write_point::<false>(key, value, deadline).map(|_| ())
+    }
+
+    /// Conditionally write with an exact absolute expiry under the shard guard.
+    #[cfg(feature = "codec")]
+    pub(crate) fn insert_if_absent_with_deadline(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        deadline: Option<u64>,
+    ) -> Result<bool, Error> {
+        self.write_point::<true>(key, value, deadline)
+    }
+
+    /// Apply the selected native layout under its ordinary shard write guard.
+    fn write_point<const ONLY_IF_ABSENT: bool>(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        deadline: Option<u64>,
+    ) -> Result<bool, Error> {
+        if key.len() > self.inner.options.max_key_bytes as usize
+            || value.len() > self.inner.options.max_value_bytes as usize
+        {
+            return Err(Error::Limit);
+        }
         let (hash, shard) = self.inner.route(key);
         let mut guard = self.inner.locks[shard].write();
         // SAFETY: unique local writer of this shard under active process custody.
         let state = unsafe { &mut *guard.0 };
+        if let Some(lru) = self.inner.geometry.lru {
+            return LruAccess::new(&self.inner, state, shard, lru)
+                .insert::<ONLY_IF_ABSENT>(hash, key, value, deadline);
+        }
         let table_hash = std::hash::BuildHasher::hash_one(&self.inner.hash, hash);
         if let Some(row) = state.table.find_mut(table_hash, |row| {
             row.hash == hash && self.inner.mapping.bytes(row.key, row.key_len) == key
         }) {
+            if ONLY_IF_ABSENT
+                && row
+                    .deadline
+                    .is_none_or(|deadline| deadline > crate::storage::ttl_now_millis())
+            {
+                return Ok(false);
+            }
             // SAFETY: bounded payload reservation; no active read guard. An input
             // borrowed from this shard cannot coexist with its write guard.
             unsafe {
@@ -571,7 +793,7 @@ impl Cache {
             }
             row.value_len = value.len();
             row.deadline = deadline;
-            return Ok(());
+            return Ok(true);
         }
         if state.free == NONE {
             let now = crate::storage::ttl_now_millis();
@@ -640,11 +862,26 @@ impl Cache {
             },
             |row| std::hash::BuildHasher::hash_one(&self.inner.hash, row.hash),
         );
-        Ok(())
+        Ok(true)
     }
-    /// Remove a row and release its fixed allocation. Expired entries are removed
+    /// Remove a row and release its mapped allocation. Expired entries are removed
     /// too but return false, matching the API's live-entry result.
     pub fn remove(&self, key: &[u8]) -> Result<bool, Error> {
+        self.remove_point(key, |_| ()).map(|live| live.is_some())
+    }
+
+    /// Remove and copy a live value atomically before recycling its backing.
+    #[cfg(feature = "codec")]
+    pub(crate) fn remove_owned(&self, key: &[u8]) -> Result<Option<bytes::Bytes>, Error> {
+        self.remove_point(key, bytes::Bytes::copy_from_slice)
+    }
+
+    /// Resolve a live removal result under the same lock that retires the row.
+    fn remove_point<T>(
+        &self,
+        key: &[u8],
+        take: impl FnOnce(&[u8]) -> T,
+    ) -> Result<Option<T>, Error> {
         if key.len() > self.inner.options.max_key_bytes as usize {
             return Err(Error::Limit);
         }
@@ -656,21 +893,33 @@ impl Cache {
             std::hash::BuildHasher::hash_one(&self.inner.hash, hash),
             |row| row.hash == hash && self.inner.mapping.bytes(row.key, row.key_len) == key,
         ) else {
-            return Ok(false);
+            return Ok(None);
         };
         let (row, _) = entry.remove();
-        self.inner.release(shard, state, row.slot);
-        Ok(row
+        let live = row
             .deadline
-            .is_none_or(|deadline| deadline > crate::storage::ttl_now_millis()))
+            .is_none_or(|deadline| deadline > crate::storage::ttl_now_millis())
+            .then(|| take(self.inner.mapping.bytes(row.value, row.value_len)));
+        if let Some(lru) = self.inner.geometry.lru {
+            LruAccess::new(&self.inner, state, shard, lru).release(row)?;
+        } else {
+            self.inner.release(shard, state, row.slot);
+        }
+        Ok(live)
     }
 }
 
 /// Borrowed payload at stable backing offsets. The guard excludes same-shard
 /// writes; the borrowed Cache handle prevents preparation until it is returned.
 pub struct Value<'a> {
+    /// Pins the borrowed bytes and identifies their source stripe.
     _guard: RwLockReadGuard<'a, StripePointer>,
+    /// Value bytes within the live mapping.
     bytes: &'a [u8],
+    /// Routed stripe within the source cache.
+    shard: u32,
+    /// Exact row slot within that stripe, including for an empty value.
+    slot: u32,
 }
 impl Deref for Value<'_> {
     type Target = [u8];
@@ -680,10 +929,20 @@ impl Deref for Value<'_> {
 }
 
 /// Prefix validation happens before native table references are formed.
-pub(super) fn compatible(mapping: &Mapping, receipt: &Readiness) -> bool {
+pub(super) fn compatible(
+    mapping: &Mapping,
+    receipt: &Readiness,
+    lru_limits: Option<LruLimits>,
+) -> bool {
     let h = mapping.header();
     h.magic == MAGIC
-        && h.layout == LAYOUT
+        && h.layout
+            == if lru_limits.is_some() {
+                LRU_LAYOUT
+            } else {
+                LAYOUT
+            }
+        && lru_limits.is_none_or(|limits| mapping.lru_limits() == limits)
         && h.options == receipt.options.into()
         && h.memory_policy == receipt.memory_policy as u64
         && mapping.memory_policy == receipt.memory_policy

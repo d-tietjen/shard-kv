@@ -1,5 +1,5 @@
 //! Bounded private Unix control transfer. No cache operations use this channel.
-use super::{Credential, Error, Peer, Readiness};
+use super::{Credential, Error, Offer, Peer};
 use std::io::{self, Read, Write};
 use std::mem::{size_of, zeroed};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -34,13 +34,13 @@ pub(super) fn authenticate(stream: &UnixStream, expected: Peer) -> Result<(), Er
 pub(super) fn send(
     stream: &mut UnixStream,
     fd: RawFd,
-    receipt: &Readiness,
+    offer: &Offer,
     credential: &[u8],
 ) -> Result<(), Error> {
     if credential.len() != 32 {
         return Err(Error::Unauthorized);
     }
-    let bytes = serde_json::to_vec(receipt).map_err(io::Error::other)?;
+    let bytes = serde_json::to_vec(offer).map_err(io::Error::other)?;
     if bytes.len() > 2048 {
         return Err(Error::Profile);
     }
@@ -75,7 +75,7 @@ pub(super) fn send(
     Ok(())
 }
 
-pub(super) fn receive(stream: &mut UnixStream) -> Result<(OwnedFd, Readiness, Credential), Error> {
+pub(super) fn receive(stream: &mut UnixStream) -> Result<(OwnedFd, Offer, Credential), Error> {
     let mut tag = [0u8];
     let mut iov = libc::iovec {
         iov_base: tag.as_mut_ptr().cast(),
@@ -130,8 +130,8 @@ pub(super) fn receive(stream: &mut UnixStream) -> Result<(OwnedFd, Readiness, Cr
     }
     let mut bytes = vec![0; len];
     stream.read_exact(&mut bytes)?;
-    let receipt = serde_json::from_slice(&bytes).map_err(|_| Error::Profile)?;
+    let offer = serde_json::from_slice(&bytes).map_err(|_| Error::Profile)?;
     let mut credential = Credential::new();
     stream.read_exact(credential.bytes_mut())?;
-    Ok((fd, receipt, credential))
+    Ok((fd, offer, credential))
 }

@@ -15,6 +15,19 @@ use thiserror::Error;
 use crate::cache::{CacheOptions, DEFAULT_CACHE_SHARDS, SharedCache};
 use crate::storage::{EmbeddedKeyRoute, EmbeddedRouteMode, PreparedPointKey};
 
+#[cfg(all(
+    feature = "succession",
+    target_os = "linux",
+    target_pointer_width = "64"
+))]
+mod retained;
+#[cfg(all(
+    feature = "succession",
+    target_os = "linux",
+    target_pointer_width = "64"
+))]
+pub use retained::{RetainedCodecError, RetainedCodecShardMap, RetainedCodecShardMapRef};
+
 /// Encoded key or value bytes produced by a typed map codec.
 #[derive(Debug, Clone)]
 pub enum EncodedBytes<'a> {
@@ -478,16 +491,11 @@ impl<K, V, const SHARDS: usize> CodecShardMap<K, V, SHARDS> {
     {
         let mut result = Ok(());
         self.raw.visit_keys(|raw_key| {
-            let Some(key) = self.strip_namespace(raw_key) else {
-                return true;
-            };
-            match K::decode_key(key) {
-                Ok(key) => visitor(key),
-                Err(error) => {
-                    result = Err(error);
-                    false
-                }
-            }
+            visit_decoded(
+                decode_namespaced_key::<K>(&self.namespace_prefix, raw_key),
+                &mut result,
+                &mut visitor,
+            )
         });
         result
     }
@@ -516,18 +524,11 @@ impl<K, V, const SHARDS: usize> CodecShardMap<K, V, SHARDS> {
     {
         let mut result = Ok(());
         let visit_result = self.raw.visit_entries(|raw_key, raw_value, _expire_at_ms| {
-            let Some(key) = self.strip_namespace(raw_key) else {
-                return true;
-            };
-            match K::decode_key(key)
-                .and_then(|key| V::decode_owned(raw_value).map(|value| (key, value)))
-            {
-                Ok((key, value)) => visitor(key, value),
-                Err(error) => {
-                    result = Err(error);
-                    false
-                }
-            }
+            visit_decoded(
+                decode_namespaced_entry::<K, V>(&self.namespace_prefix, raw_key, raw_value),
+                &mut result,
+                |(key, value)| visitor(key, value),
+            )
         });
         if result.is_ok()
             && let Err(error) = visit_result
@@ -554,23 +555,60 @@ impl<K, V, const SHARDS: usize> CodecShardMap<K, V, SHARDS> {
 
     #[inline(always)]
     fn namespaced_key<'a>(&self, key: EncodedBytes<'a>) -> EncodedBytes<'a> {
-        if self.namespace_prefix.is_empty() {
-            return key;
-        }
+        encode_namespaced_key(&self.namespace_prefix, key)
+    }
+}
 
-        let key_bytes = key.as_slice();
-        let mut encoded = BytesMut::with_capacity(self.namespace_prefix.len() + key_bytes.len());
-        encoded.extend_from_slice(self.namespace_prefix.as_ref());
-        encoded.extend_from_slice(key_bytes);
-        EncodedBytes::Owned(encoded.freeze())
+/// Encode a point key with the namespace prefix while keeping unscoped keys unchanged.
+#[inline(always)]
+fn encode_namespaced_key<'a>(prefix: &[u8], key: EncodedBytes<'a>) -> EncodedBytes<'a> {
+    if prefix.is_empty() {
+        return key;
     }
 
-    #[inline(always)]
-    fn strip_namespace<'a>(&self, key: &'a [u8]) -> Option<&'a [u8]> {
-        if self.namespace_prefix.is_empty() {
-            return Some(key);
+    let key_bytes = key.as_slice();
+    let mut encoded = BytesMut::with_capacity(prefix.len() + key_bytes.len());
+    encoded.extend_from_slice(prefix);
+    encoded.extend_from_slice(key_bytes);
+    EncodedBytes::Owned(encoded.freeze())
+}
+
+/// Decode the key suffix only when its raw key belongs to the requested namespace.
+#[inline(always)]
+fn decode_namespaced_key<K: CodecKeyDecode>(
+    prefix: &[u8],
+    key: &[u8],
+) -> Result<Option<K>, CodecError> {
+    key.strip_prefix(prefix).map(K::decode_key).transpose()
+}
+
+/// Decode a visible key and its value into owned types for an entry visitor.
+#[inline(always)]
+fn decode_namespaced_entry<K: CodecKeyDecode, V: CodecValue>(
+    prefix: &[u8],
+    key: &[u8],
+    value: &[u8],
+) -> Result<Option<(K, V)>, CodecError> {
+    let Some(key) = decode_namespaced_key(prefix, key)? else {
+        return Ok(None);
+    };
+    Ok(Some((key, V::decode_owned(value)?)))
+}
+
+/// Apply a typed visitor or stop the raw scan at its first decoding error.
+#[inline(always)]
+fn visit_decoded<T>(
+    entry: Result<Option<T>, CodecError>,
+    result: &mut Result<(), CodecError>,
+    visitor: impl FnOnce(T) -> bool,
+) -> bool {
+    match entry {
+        Ok(Some(entry)) => visitor(entry),
+        Ok(None) => true,
+        Err(error) => {
+            *result = Err(error);
+            false
         }
-        key.strip_prefix(self.namespace_prefix.as_ref())
     }
 }
 

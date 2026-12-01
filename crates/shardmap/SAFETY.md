@@ -128,8 +128,10 @@ range and one active process. Ordinary heap-backed APIs are unchanged.
 The integer-only control prefix is checked for format, geometry, build identity,
 profile, backing identity and recipient/capability before native table access.
 The remaining mapping contains Rust/hashbrown tables, a single-allocation region
-allocator and bounded payload slots. Native metadata is not an untrusted-byte
-format. Both receivers require trusted producer/consumer builds and exclusive
+allocator and bounded payload storage. Format 4 reserves payload in each slot.
+Format 5 authenticates its byte budgets and places the stable slots, LRU state
+and variable-payload arena in disjoint ranges of each stripe. Both receivers
+require trusted producer/consumer builds and exclusive
 custody without competing raw writes or aliases. `Staged::receive` requires
 one exact build. `Staged::receive_qualified` further relies on a locally
 provisioned, directional qualification of two exact artifacts and their native
@@ -143,7 +145,11 @@ reserved before exposure, with live quota at most half the table's insertion
 capacity, allowing tombstone cleanup in place during deletion churn. Payload/free
 list offsets stay within disjoint geometry checked against the 1 GiB bound. Safe
 writes enforce key/value limits. One local reader-biased shard lock protects each
-native table; a Value guard excludes mutation of its borrowed bytes. No shared
+native table; a `Value` guard pins the exact stripe and slot while its bytes are
+borrowed. Format 5 writes recycle extents under the same stripe write lock
+that protects row removal and replacement. Expired rows can be reclaimed to
+retry physical allocation. Replacement writes reserve space before retiring a
+live payload, and capacity refusal leaves live rows intact. No shared
 Rust lock, arbitrary object graph, vtable or global heap allocator is imported.
 
 Cache preparation consumes the last active handle. The private Arc cannot become

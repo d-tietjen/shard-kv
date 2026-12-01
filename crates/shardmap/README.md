@@ -570,6 +570,7 @@ embedding the protocol layer, or wiring storage into a specialized runtime.
 - `ShardMapOptions`: native typed map capacity and default TTL options.
 - `ShardMapWithShards<N, K, V>`: native typed embedded map with an explicit stripe count.
 - `CodecShardMap<K, V>`: feature-gated typed facade over the shared byte engine.
+- `RetainedCodecShardMap<K, V>` provides typed namespaces over an active succession cache.
 - `ShardCache`: raw byte cache handle.
 - `ShardCacheWithShards<N>`: raw byte cache with an explicit stripe count.
 - `SharedCache`: lower-level raw byte shared-cache type.
@@ -591,6 +592,7 @@ embedding the protocol layer, or wiring storage into a specialized runtime.
 | `server` | No | TCP server internals used by the `shardcache` package. |
 | `redis-server` | No | Server internals plus Redis/Valkey compatibility. |
 | `codec` | No | `CodecShardMap` and codec traits for namespaced typed facades over one shared byte engine. |
+| `succession` | No | Fixed-address cache backing for same-host transfers on 64-bit Linux. Enable with `codec` for retained typed namespaces. |
 | `telemetry` | No | Embedded operational metrics. |
 | `parent-telemetry-runtime` | No | Embedded telemetry constructors that use a parent-provided fast-telemetry runtime or create a shardmap-owned fallback. |
 | `monoio` | No | Linux-only server transport internals. |
@@ -628,9 +630,11 @@ Licensed under Apache-2.0.
 ## Same-host service succession (opt-in)
 
 Enable `succession` on 64-bit Linux and create `succession::Cache` **before
-warming the service**. This experimental bounded point-cache profile retains
-native `hashbrown::HashTable` indexes and fixed key/value allocations in a
-size-sealed anonymous memfd. It uses the same hash-table family, randomized local
+warming the service**. `Cache::create` selects Format 4 with fixed key and
+value slots. `Cache::create_lru` selects Format 5 with variable-size payload
+allocations and a striped byte budget. Both retain native `hashbrown::HashTable`
+indexes and payloads in a size-sealed anonymous memfd. They use the same
+hash-table family, randomized local
 bucket hashing, XXH3 shard routing, cached TTL clock and cache-padded reader-biased
 shard locks as the ordinary engine. It does not import an existing private-heap
 `SharedCache`, or support the full engine's object, governance or overflow state.
@@ -678,7 +682,7 @@ its handle, so recover it explicitly when resuming. On successful prepare, only
 `Prepared` remains in A. `Prepared::abort` returns a new active Cache on the same
 backing; dropping Prepared never guesses that the global decision was ABORT.
 
-Entry/key/value bounds reserve at most 1 GiB. Small profiles have one shard;
+Format 4 entry/key/value bounds reserve at most 1 GiB. Small profiles have one shard;
 profiles with at least 256 slots have 64. `capacity` is a total slot budget divided
 into fixed shard quotas, exposed by `shard_count`/`shard_capacity`. A full routed
 shard refuses insertion even if another shard has spare slots. There is no spill,
@@ -692,13 +696,66 @@ resolution, exact-clock fallback if its updater cannot start). Absolute deadline
 remain unchanged across custody transfer. Wall-clock adjustments have the same
 effect as in the ordinary cache. `None` selects the configured default TTL; zero
 expires immediately. `no-ttl` does not disable this profile's TTL checks. Expiring
-matches check the clock; non-expiring reads skip it. Typed objects, Redis commands,
+matches check the clock; non-expiring reads skip it. Redis commands,
 semantic/governance metadata, persistence and overflow are unsupported. This
 feature does not make the existing server or an Eden deployment handoff-capable.
 
+### Retained typed LRU (Format 5)
+
+Set `LruOptions::memory_limit_bytes` to the logical budget for encoded keys
+and values. The cache divides it across routed shards and rounds up per shard.
+Typed namespaces on one cache compete for that same budget and eviction order.
+Successful writes refresh recency. Reads leave recency unchanged. Writes under
+logical byte pressure reclaim expired rows and evict the oldest writes first.
+
+`LruOptions::payload_capacity_bytes` reserves physical payload space, divided
+across shards and rounded up to eight-byte units. The full mapping also includes
+slot, index, and allocator metadata. A shard can exhaust its slot quota or
+contiguous payload space while its logical byte usage is below the limit. Size
+the physical reservation for alignment, fragmentation, and replacement headroom.
+Physical exhaustion returns `Error::Capacity`. Format 5 backing is pageable.
+
+With `codec` and `succession`, use `RetainedCodecShardMap` to create views with
+distinct non-empty namespaces. Key bounds include the encoded namespace.
+Borrowed reads hold a shard lock over the mapped bytes. Owned reads copy the
+bytes and decode after releasing the lock. Explicit TTL arguments override
+the view's default, with `None` selecting no expiration.
+
+```rust,ignore
+use bytes::Bytes;
+use shardmap::RetainedCodecShardMap;
+use shardmap::succession::{protect_current_process, Cache, LruOptions, Options};
+
+protect_current_process()?;
+let cache = Cache::create_lru(LruOptions {
+    slots: Options {
+        capacity: 4096,
+        max_key_bytes: 256,
+        max_value_bytes: 4096,
+        default_ttl_ms: None,
+    },
+    memory_limit_bytes: 2 * 1024 * 1024,
+    payload_capacity_bytes: 4 * 1024 * 1024,
+})?;
+let sessions = RetainedCodecShardMap::<String, String>::from_retained_engine(
+    Bytes::from_static(b"sessions"),
+    cache.clone(),
+)?;
+sessions.insert_ref("session-1", "ready")?;
+drop(sessions);
+```
+
+Release all borrowed reads and drop other view handles before consuming the
+last cache handle for preparation. An aborted transfer returns A's active
+cache. After activation, recreate B's views over the retained cache using the
+same namespaces, codecs, and view-local TTL defaults.
+
 ### Native compatibility and address requirements
 
-Format 4 contains native Rust/hashbrown/allocator metadata and pointers.
+Both formats contain native Rust/hashbrown/allocator metadata and pointers.
+Format 4 retains its original receipt and authorization domain. Format 5 uses
+a separate authenticated envelope that binds its logical and physical limits.
+A receiver requires matching wire and backing formats.
 `Staged::receive` requires the exact engine build. The fingerprint covers engine
 Rust sources, compiler identity, target/features/build flags and locked inputs.
 Both receivers validate the native geometry before accessing the table.
@@ -709,8 +766,9 @@ the same native layout, allocator, hashing and cache profile. The trusted
 supervisor pins both executables and obtains peer PIDs from its own child
 custody. B checks its own compiled digest before receiving a descriptor and
 matches the expected source digest to A's authenticated receipt and immutable
-backing header. A uses the original Format 4 protocol. Pair authorization must
-come from the supervisor, independent of the offered receipt. Inherited backing
+backing header. Format 5 needs its own qualification, even for a build pair
+already qualified for Format 4. Pair authorization must come from the
+supervisor, independent of the offered receipt. Inherited backing
 continues to serve through B after A exits. A later attempt to prepare that
 backing returns B's active cache immediately with `Error::Profile`, before
 parking it or waiting for workers.
@@ -794,6 +852,10 @@ supported. A must not remain as a permanent cache relay.
 
 Run `cargo test --locked -p shardmap --features succession` for the public API,
 borrow/worker drain, capacity/TTL/churn and authorization/ownership regressions.
+Run `cargo test --locked -p shardmap --features codec,succession --test retained_typed_handoff`
+to exercise Format 5 commit and abort with separate processes, retained typed
+namespaces, and shared eviction. This fixture uses the same engine build in
+both processes.
 `python3 scripts/prove-cache-succession.py /path/to/evidence` builds distinct
 interface executables and an incompatible-feature artifact. It checks retained
 index/payload bytes, same pointers, B after A exit, explicit/ambiguous decisions,

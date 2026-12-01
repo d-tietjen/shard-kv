@@ -57,6 +57,13 @@ pub use codec::{
     CodecError, CodecKey, CodecKeyDecode, CodecShardMap, CodecShardMapRef, CodecShardMapWithShards,
     CodecValue, CodecValueEncode, EncodedBytes,
 };
+#[cfg(all(
+    feature = "codec",
+    feature = "succession",
+    target_os = "linux",
+    target_pointer_width = "64"
+))]
+pub use codec::{RetainedCodecError, RetainedCodecShardMap, RetainedCodecShardMapRef};
 #[cfg(feature = "embedded")]
 pub use error::{Result, ShardCacheError};
 #[cfg(feature = "embedded")]
