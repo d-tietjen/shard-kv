@@ -102,7 +102,7 @@ impl<'a> LruAccess<'a> {
         value: &[u8],
         deadline: Option<u64>,
     ) -> Result<bool, Error> {
-        let table_hash = self.inner.hash.hash_one(hash);
+        let table_hash = BuildHasher::hash_one(&self.inner.hash, hash);
         let mut existing = self.find(table_hash, hash, key);
         if ONLY_IF_ABSENT
             && existing.is_some_and(|(_, _, expiry)| {
@@ -149,9 +149,9 @@ impl<'a> LruAccess<'a> {
                 .ok_or(Error::Profile)?;
             *previous = row;
         } else {
-            self.stripe
-                .table
-                .insert_unique(table_hash, row, |row| self.inner.hash.hash_one(row.hash));
+            self.stripe.table.insert_unique(table_hash, row, |row| {
+                BuildHasher::hash_one(&self.inner.hash, row.hash)
+            });
         }
         self.link_newest(slot, hash, payload);
         self.state.bytes += bytes;
@@ -217,7 +217,9 @@ impl<'a> LruAccess<'a> {
             let row = self
                 .stripe
                 .table
-                .find(self.inner.hash.hash_one(slot.hash), |row| row.slot == id)
+                .find(BuildHasher::hash_one(&self.inner.hash, slot.hash), |row| {
+                    row.slot == id
+                })
                 .ok_or(Error::Profile)?;
             if row.deadline.is_some_and(|deadline| deadline <= now) {
                 self.evict(id)?;
@@ -236,7 +238,9 @@ impl<'a> LruAccess<'a> {
         let entry = self
             .stripe
             .table
-            .find_entry(self.inner.hash.hash_one(hash), |row| row.slot == slot)
+            .find_entry(BuildHasher::hash_one(&self.inner.hash, hash), |row| {
+                row.slot == slot
+            })
             .map_err(|_| Error::Profile)?;
         let (row, _) = entry.remove();
         self.release(row)
