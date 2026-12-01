@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::Barrier;
 use std::thread;
 
 fn options(capacity: u32) -> Options {
@@ -89,6 +90,115 @@ fn offset_diagnostics_are_explicit_and_refuse_another_cache() {
     );
     assert!(slot < payload);
     assert!(matches!(other.value_offsets(&value), Err(Error::Profile)));
+}
+
+/// Conditional writes retain one winner across activation and can replace an expired row.
+#[test]
+fn conditional_insert_retains_the_competing_winner() {
+    let cache = Cache::create(options(2)).expect("create");
+    let start = Barrier::new(2);
+    let attempt = |value: &[u8]| {
+        start.wait();
+        cache
+            .insert_if_absent(b"winner", value, None)
+            .expect("conditional insert")
+    };
+    let [first, second] = thread::scope(|scope| {
+        let first = scope.spawn(|| attempt(b"first"));
+        let second = scope.spawn(|| attempt(b"second"));
+        [
+            first.join().expect("first writer"),
+            second.join().expect("second writer"),
+        ]
+    });
+    assert_ne!(first, second);
+    let expected: &[u8] = if first { b"first" } else { b"second" };
+    let winner = cache.get(b"winner").expect("lookup").expect("winner");
+    assert_eq!(&*winner, expected);
+    let offsets = cache.value_offsets(&winner).expect("winner offsets");
+    drop(winner);
+    cache
+        .insert(b"expired", b"old", Some(Duration::ZERO))
+        .expect("write immediately expired row");
+
+    let prepared = prepare(cache);
+    let resumed = staged(&prepared)
+        .activate(prepared.receipt.operation)
+        .expect("activate committed cache");
+    drop(prepared);
+    assert!(
+        !resumed
+            .insert_if_absent(b"winner", b"overwrite", Some(Duration::ZERO))
+            .expect("live row refuses replacement")
+    );
+    let winner = resumed.get(b"winner").expect("lookup").expect("winner");
+    assert_eq!(&*winner, expected);
+    assert_eq!(
+        resumed.value_offsets(&winner).expect("winner offsets"),
+        offsets
+    );
+    drop(winner);
+    assert!(
+        resumed
+            .insert_if_absent(b"expired", b"new", None)
+            .expect("replace expired row in the full shard")
+    );
+    assert_eq!(
+        &*resumed.get(b"expired").expect("lookup").expect("live row"),
+        b"new"
+    );
+}
+
+/// Namespace scans borrow only live matching records after cache activation.
+#[test]
+fn prefix_visit_selects_live_rows_after_activation() {
+    let cache = Cache::create(options(4)).expect("create");
+    for (key, val, ttl) in [
+        (&b"org/a/first"[..], &b"one"[..], None),
+        (b"org/a/second", b"two", Some(Duration::from_secs(60))),
+        (b"org/a/expired", b"expired", Some(Duration::ZERO)),
+        (b"org/b/first", b"other", None),
+    ] {
+        cache.insert(key, val, ttl).expect("populate namespace");
+    }
+    let prepared = prepare(cache);
+    let cache = staged(&prepared)
+        .activate(prepared.receipt.operation)
+        .expect("activate committed cache");
+    drop(prepared);
+
+    let mut keys = Vec::new();
+    cache.visit_prefix(b"org/a/", |key, value, deadline| {
+        if key == b"org/a/first" {
+            assert_eq!(value, b"one");
+            assert!(deadline.is_none());
+        } else {
+            assert_eq!(key, b"org/a/second");
+            assert_eq!(value, b"two");
+            assert!(deadline.is_some());
+        }
+        keys.push(key.to_vec());
+        true
+    });
+    keys.sort();
+    assert_eq!(keys, [b"org/a/first".to_vec(), b"org/a/second".to_vec()]);
+
+    let mut visited = 0;
+    cache.visit_prefix(b"org/a/", |_, _, _| {
+        visited += 1;
+        false
+    });
+    assert_eq!(visited, 1);
+    for key in keys {
+        assert!(cache.remove(&key).expect("invalidate matching key"));
+    }
+    assert_eq!(
+        &*cache
+            .get(b"org/b/first")
+            .expect("lookup")
+            .expect("other namespace"),
+        b"other"
+    );
 }
 
 #[test]

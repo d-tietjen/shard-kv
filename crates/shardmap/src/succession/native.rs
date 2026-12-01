@@ -536,10 +536,70 @@ impl Cache {
             bytes,
         }))
     }
+
+    /// Visit live entries whose encoded keys start with `prefix`.
+    ///
+    /// The scan evaluates expiry at its start and passes the absolute Unix-ms
+    /// deadline, or `None` for a non-expiring entry. Return false to stop.
+    /// Keys and payloads borrow the mapping under a shard read lock, so the
+    /// visitor must avoid reentering the cache. Use application-level
+    /// quiescence when the scan must observe a consistent state across shards.
+    pub fn visit_prefix(
+        &self,
+        prefix: &[u8],
+        mut visitor: impl FnMut(&[u8], &[u8], Option<u64>) -> bool,
+    ) {
+        let now = crate::storage::ttl_now_millis();
+        for lock in &self.inner.locks[..self.inner.geometry.shards] {
+            let guard = lock.read();
+            // SAFETY: the shard read guard pins its native table and payloads.
+            let state = unsafe { &*guard.0 };
+            for row in state.table.iter() {
+                let key = self.inner.mapping.bytes(row.key, row.key_len);
+                if !key.starts_with(prefix) || row.deadline.is_some_and(|deadline| deadline <= now)
+                {
+                    continue;
+                }
+                let value = self.inner.mapping.bytes(row.value, row.value_len);
+                if !visitor(key, value, row.deadline) {
+                    return;
+                }
+            }
+        }
+    }
+
     /// Insert/update within one shard's fixed quota. Full shards may reclaim
     /// expired entries; live entries are not evicted or moved between shards.
     /// TTL follows the ordinary engine's cached Unix-ms clock; None uses default.
     pub fn insert(&self, key: &[u8], value: &[u8], ttl: Option<Duration>) -> Result<(), Error> {
+        self.insert_point::<false>(key, value, ttl).map(|_| ())
+    }
+
+    /// Insert a key only when it is absent or expired under the shard's write lock.
+    ///
+    /// Returns true when this call stored the value. A live key retains its
+    /// value and expiration and returns false. The configured default TTL
+    /// applies when `ttl` is omitted.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid key, value or TTL bound, or when the
+    /// routed shard has no space for a new key.
+    pub fn insert_if_absent(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        ttl: Option<Duration>,
+    ) -> Result<bool, Error> {
+        self.insert_point::<true>(key, value, ttl)
+    }
+
+    /// Write through one shard guard, with a live-key check for conditional writes.
+    fn insert_point<const ONLY_IF_ABSENT: bool>(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        ttl: Option<Duration>,
+    ) -> Result<bool, Error> {
         if key.len() > self.inner.options.max_key_bytes as usize
             || value.len() > self.inner.options.max_value_bytes as usize
         {
@@ -564,6 +624,13 @@ impl Cache {
         if let Some(row) = state.table.find_mut(table_hash, |row| {
             row.hash == hash && self.inner.mapping.bytes(row.key, row.key_len) == key
         }) {
+            if ONLY_IF_ABSENT
+                && row
+                    .deadline
+                    .is_none_or(|deadline| deadline > crate::storage::ttl_now_millis())
+            {
+                return Ok(false);
+            }
             // SAFETY: bounded payload reservation; no active read guard. An input
             // borrowed from this shard cannot coexist with its write guard.
             unsafe {
@@ -571,7 +638,7 @@ impl Cache {
             }
             row.value_len = value.len();
             row.deadline = deadline;
-            return Ok(());
+            return Ok(true);
         }
         if state.free == NONE {
             let now = crate::storage::ttl_now_millis();
@@ -640,7 +707,7 @@ impl Cache {
             },
             |row| std::hash::BuildHasher::hash_one(&self.inner.hash, row.hash),
         );
-        Ok(())
+        Ok(true)
     }
     /// Remove a row and release its fixed allocation. Expired entries are removed
     /// too but return false, matching the API's live-entry result.
