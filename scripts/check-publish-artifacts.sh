@@ -16,20 +16,6 @@ package_crate() {
   cargo package -p "$package" --locked --allow-dirty "$@"
 }
 
-package_crate_with_local_dependency_patches() {
-  local package="$1"
-  shift
-  cargo package -p "$package" --locked --allow-dirty \
-    --config "patch.crates-io.shardmap.path=\"$root/crates/shardmap\"" \
-    --config "patch.crates-io.shardcache-client-rs.path=\"$root/crates/shardcache-client-rs\"" \
-    "$@"
-}
-
-package_shardmap_with_local_client_patch() {
-  cargo package -p shardmap --locked --allow-dirty --all-features \
-    --config "patch.crates-io.shardcache-client-rs.path=\"$root/crates/shardcache-client-rs\""
-}
-
 unpack_crate() {
   local package="$1"
   local version="$2"
@@ -58,13 +44,20 @@ shardcache-client-rs = { path = "$unpacked/shardcache-client-rs-$client_version"
 EOF
 }
 
-write_shardcache_patch_table() {
-  cat <<EOF
-
-[patch.crates-io]
-shardmap = { path = "$unpacked/shardmap-$shardmap_version" }
-shardcache-client-rs = { path = "$unpacked/shardcache-client-rs-$client_version" }
-EOF
+# Check Cargo's actual resolution. Only the named unpacked packages and the test
+# application may come from local paths. Everything else must be on crates.io.
+verify_sources() {
+  python3 -c '
+import json, pathlib, sys
+local = set()
+for p in json.load(sys.stdin)["packages"]:
+    if p["source"] is None:
+        local.add(pathlib.Path(p["manifest_path"]).resolve().parent)
+    elif p["source"] != "registry+https://github.com/rust-lang/crates.io-index":
+        sys.exit("unexpected source for {}: {}".format(p["name"], p["source"]))
+if local != {pathlib.Path(p).resolve() for p in sys.argv[1:]}:
+    sys.exit(f"unexpected local dependencies: {local}")
+' "$@"
 }
 
 check_consumer() {
@@ -78,20 +71,22 @@ check_consumer() {
 check_shardcache_binary() {
   local manifest="$unpacked/shardcache-$shardcache_version/Cargo.toml"
 
-  write_shardcache_patch_table >>"$manifest"
-
   echo "checking packaged binary: shardcache default"
-  cargo check --manifest-path "$manifest"
+  cargo check --manifest-path "$manifest" "${patches[@]}"
 
   echo "checking packaged binary: shardcache redis-server"
-  cargo check --manifest-path "$manifest" \
+  cargo check --manifest-path "$manifest" "${patches[@]}" \
     --no-default-features \
     --features redis-server,redis-functions,redis-modules-all
 
   echo "checking packaged binary: shardcache SCNP TLS overflow"
-  cargo check --manifest-path "$manifest" \
+  cargo check --manifest-path "$manifest" "${patches[@]}" \
     --no-default-features \
     --features redis-server,kv-overflow,scnp-tls
+  cargo metadata --manifest-path "$manifest" "${patches[@]}" --locked --format-version 1 \
+    --no-default-features --features redis-server,kv-overflow,scnp-tls |
+    verify_sources "$unpacked/shardcache-$shardcache_version" "$unpacked/shardmap-$shardmap_version" \
+      "$unpacked/shardcache-client-rs-$client_version"
 }
 
 shardmap_version="$(pkg_version shardmap)"
@@ -103,22 +98,47 @@ trap 'rm -rf "$tmp"' EXIT
 unpacked="$tmp/unpacked"
 mkdir -p "$unpacked"
 
+# Cargo resolves the locked workspace while creating the archives. Supply its
+# existing paths for versions that have yet to reach the index. After packaging,
+# resolve every consumer against the extracted files, leaving manifests intact.
 package_crate shardcache-client-rs
-package_shardmap_with_local_client_patch
-
-# This crate depends on the workspace shardmap version. During a PR for a new
-# shardmap release, that exact version is not indexed on crates.io yet. Use a
-# temporary Cargo patch only while creating the dependent archive so CI can
-# still validate the packaged source before the publish-order handoff.
-package_crate_with_local_dependency_patches shardcache --no-verify
-
-unpack_crate shardmap "$shardmap_version"
-unpack_crate shardcache "$shardcache_version"
 unpack_crate shardcache-client-rs "$client_version"
+patches=(--config "patch.crates-io.shardcache-client-rs.path=\"$unpacked/shardcache-client-rs-$client_version\"")
+
+package_crate shardmap --all-features \
+  --config "patch.crates-io.shardcache-client-rs.path=\"$root/crates/shardcache-client-rs\""
+unpack_crate shardmap "$shardmap_version"
+patches+=(--config "patch.crates-io.shardmap.path=\"$unpacked/shardmap-$shardmap_version\"")
+
+package_crate shardcache --no-verify \
+  --config "patch.crates-io.shardcache-client-rs.path=\"$root/crates/shardcache-client-rs\"" \
+  --config "patch.crates-io.shardmap.path=\"$root/crates/shardmap\""
+unpack_crate shardcache "$shardcache_version"
+
+# Run the packaged example as the entire application in a separate Cargo project.
+retained="$unpacked/retained-consumer"
+mkdir -p "$retained/src"
+cp "$unpacked/shardmap-$shardmap_version/examples/retained_upgrade.rs" "$retained/src/main.rs"
+cat >"$retained/Cargo.toml" <<EOF
+[workspace]
+
+[package]
+name = "retained-consumer"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+shardmap = { path = "../shardmap-$shardmap_version", version = "=$shardmap_version", default-features = false, features = ["codec", "succession"] }
+tempfile = "3.27"
+EOF
+cargo run --manifest-path "$retained/Cargo.toml"
+cargo metadata --locked --format-version 1 --manifest-path "$retained/Cargo.toml" |
+  verify_sources "$retained" "$unpacked/shardmap-$shardmap_version"
 
 check_shardcache_binary
 
-# Compile the public retained-cache API from its actual packaged archive.
+# Check the untyped API in isolation as well.
 cargo check --manifest-path "$unpacked/shardmap-$shardmap_version/Cargo.toml" --no-default-features --features succession \
   --config "patch.crates-io.shardcache-client-rs.path=\"$unpacked/shardcache-client-rs-$client_version\""
 
@@ -133,8 +153,8 @@ edition = "2024"
 publish = false
 
 [dependencies]
-shardmap = "$shardmap_version"
-shardcache-client-rs = "$client_version"
+shardmap = "=$shardmap_version"
+shardcache-client-rs = "=$client_version"
 EOF
 write_patch_table >>"$default_consumer/Cargo.toml"
 
@@ -149,8 +169,8 @@ edition = "2024"
 publish = false
 
 [dependencies]
-shardmap = { version = "$shardmap_version", default-features = false, features = ["redis-server", "redis-functions", "redis-modules-all"] }
-shardcache-client-rs = "$client_version"
+shardmap = { version = "=$shardmap_version", default-features = false, features = ["redis-server", "redis-functions", "redis-modules-all"] }
+shardcache-client-rs = "=$client_version"
 EOF
 write_patch_table >>"$redis_consumer/Cargo.toml"
 
@@ -168,7 +188,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-shardmap = { version = "$shardmap_version", features = ["kv-overflow-redis"] }
+shardmap = { version = "=$shardmap_version", features = ["kv-overflow-redis"] }
 EOF
 write_patch_table >>"$kv_overflow_consumer/Cargo.toml"
 
@@ -185,8 +205,14 @@ edition = "2024"
 publish = false
 
 [dependencies]
-shardmap = { version = "$shardmap_version", default-features = false, features = ["scnp-tls"] }
+shardmap = { version = "=$shardmap_version", default-features = false, features = ["scnp-tls"] }
 EOF
 write_patch_table >>"$scnp_tls_consumer/Cargo.toml"
 
 check_consumer scnp-tls-consumer
+
+# Report exactly the three verified archives, in registry publication order.
+(
+  cd "${CARGO_TARGET_DIR:-$root/target}/package"
+  sha256sum "shardcache-client-rs-$client_version.crate" "shardmap-$shardmap_version.crate" "shardcache-$shardcache_version.crate"
+)

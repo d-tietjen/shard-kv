@@ -238,3 +238,7 @@ required-features = ["succession"]
 [[example]]
 name = "cache_succession_bench"
 required-features = ["succession"]
+
+[[example]]
+name = "retained_upgrade"
+required-features = ["codec", "succession"]

@@ -8,16 +8,16 @@ server ports. This crate is intentionally small and synchronous: one client owns
 one or more TCP connections and is meant to be used directly from worker
 threads.
 
-This is one of the three publishable crates in the 0.8.x release line alongside
+This is one of the three publishable crates in the 0.12.x release line alongside
 `shardmap` and `shardcache`.
 
 ## Install
 
-Use the published crate from crates.io:
+After publication, use this dependency from crates.io.
 
 ```toml
 [dependencies]
-shardcache-client-rs = "0.10.0"
+shardcache-client-rs = "0.12.1"
 ```
 
 From a workspace checkout, use a path dependency:
@@ -223,7 +223,7 @@ without enabling the complete optional Redis command API:
 
 ```toml
 [dependencies]
-shardcache-client-rs = { version = "0.10.0", features = ["vector"] }
+shardcache-client-rs = { version = "0.12.1", features = ["vector"] }
 ```
 
 `VSIM` always requests `WITHSCORES WITHATTRIBS`, giving every successful query
@@ -305,7 +305,7 @@ building RESP request frames in user code.
 
 ```toml
 [dependencies]
-shardcache-client-rs = { version = "0.10.0", features = ["redis"] }
+shardcache-client-rs = { version = "0.12.1", features = ["redis"] }
 ```
 
 The primary API is the first-party Redis namespace on the client. Common

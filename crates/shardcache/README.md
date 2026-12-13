@@ -10,13 +10,13 @@
 cargo run -p shardcache -- --bind-addr 127.0.0.1:6380 --disable-persistence
 ```
 
-Install the binary from crates.io:
+After publication, install the binary from crates.io.
 
 ```sh
-cargo install shardcache --version 0.10.0 --locked
+cargo install shardcache --version 0.12.1 --locked
 ```
 
-Install the binary from a checkout:
+To install the binary from a checkout, run this command.
 
 ```sh
 cargo install --path crates/shardcache --locked

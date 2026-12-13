@@ -10,9 +10,11 @@ Use `shardmap` when you want an embedded Rust cache. Use the repository's
 
 ## Install
 
+After publication, add this dependency to `Cargo.toml`.
+
 ```toml
 [dependencies]
-shardmap = "0.10.0"
+shardmap = "0.12.1"
 ```
 
 ## Quick Start
@@ -750,6 +752,61 @@ last cache handle for preparation. An aborted transfer returns A's active
 cache. After activation, recreate B's views over the retained cache using the
 same namespaces, codecs, and view-local TTL defaults.
 
+### Try a typed upgrade from the package
+
+Use Rust 1.93 or later on 64-bit Linux. This example was tested with Rust
+1.93.0 on x86-64 Ubuntu 24.04. It uses `/proc/self/exe`, a private Unix socket,
+memfd seals, process protection and a free virtual address range shared by
+both processes. The default profile is pageable. Allow the service to use
+these Linux facilities and grant the two peers the same service UID.
+
+From a clean directory containing the unpacked `shardmap-0.12.1`
+archive, run the included
+[`retained_upgrade`](examples/retained_upgrade.rs) as a separate application.
+The registry supplies the remaining Rust dependencies. No server is needed.
+
+```sh
+mkdir -p retained-consumer/src
+cp shardmap-0.12.1/examples/retained_upgrade.rs retained-consumer/src/main.rs
+cat >retained-consumer/Cargo.toml <<'EOF'
+[workspace]
+
+[package]
+name = "retained-consumer"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+shardmap = { path = "../shardmap-0.12.1", version = "=0.12.1", default-features = false, features = ["codec", "succession"] }
+tempfile = "3.27"
+EOF
+cargo run --manifest-path retained-consumer/Cargo.toml
+```
+
+After publication, remove the `path` field to use the registry version.
+
+* **Commit** starts the source from the same executable and warms a typed
+  `catalog` entry for 60 seconds. After the source exits, the successor reads
+  the value, compares the original absolute Unix millisecond deadline and
+  writes another key. Time spent switching counts against the TTL.
+* **Abort** discards the staged view before returning the original handle to
+  the source. The source checks the same value, deadline and a new write.
+* **Profile refused** requests a 512-byte logical limit for a 1,024-byte
+  cache. The successor rejects the mismatch before activation. The source
+  resumes only on explicit abort and repeats the checks.
+
+Only the prepared mapping survives. Rebuild application objects including
+`Arc<T>` and its counts, heap allocations, locks, tasks, codecs, database
+handles and connections. Release borrowed views and drop all other cache
+handles before preparation. The example serializes admission and has a
+single volatile decision for one cache. In a service, stop new requests,
+drain workers and persist one decision covering every participant before
+reopening admission. If import fails, discard the staged copy and record
+abort before resuming the original owner. On a lost reply keep admission
+closed and recover the recorded decision. After commit recover forward
+under the successor. A lost mapping cannot be reconstructed from a receipt.
+
 ### Native compatibility and address requirements
 
 Both formats contain native Rust/hashbrown/allocator metadata and pointers.
@@ -848,7 +905,7 @@ floor. Do not rewind TLS counters/SQL effects or retry ambiguous writes. In-plac
 mutation crashes and recovery after losing every descriptor/mapping are not
 supported. A must not remain as a permanent cache relay.
 
-### Reproduction
+### Additional checks from the repository checkout
 
 Run `cargo test --locked -p shardmap --features succession` for the public API,
 borrow/worker drain, capacity/TTL/churn and authorization/ownership regressions.

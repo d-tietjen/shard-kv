@@ -43,14 +43,14 @@ OpenSSL-backed Rustls provider.
 
 | Package | Version | License | Manifest |
 | --- | --- | --- | --- |
-| `shardcache-benchmarks` | `0.12.0` | Apache-2.0 | `benchmarks/Cargo.toml` |
-| `shardcache-c` | `0.12.0` | Apache-2.0 | `crates/shardcache-c/Cargo.toml` |
-| `shardcache-client-rs` | `0.12.0` | Apache-2.0 | `crates/shardcache-client-rs/Cargo.toml` |
-| `shardcache-formal` | `0.12.0` | Apache-2.0 | `crates/shardcache-formal/Cargo.toml` |
-| `shardcache-py` | `0.12.0` | Apache-2.0 | `crates/shardcache-py/Cargo.toml` |
-| `shardcache-runtime` | `0.12.0` | Apache-2.0 | `crates/shardcache-runtime/Cargo.toml` |
-| `shardcache` | `0.12.0` | Apache-2.0 | `crates/shardcache/Cargo.toml` |
-| `shardmap` | `0.12.0` | Apache-2.0 | `crates/shardmap/Cargo.toml` |
+| `shardcache-benchmarks` | `0.12.1` | Apache-2.0 | `benchmarks/Cargo.toml` |
+| `shardcache-c` | `0.12.1` | Apache-2.0 | `crates/shardcache-c/Cargo.toml` |
+| `shardcache-client-rs` | `0.12.1` | Apache-2.0 | `crates/shardcache-client-rs/Cargo.toml` |
+| `shardcache-formal` | `0.12.1` | Apache-2.0 | `crates/shardcache-formal/Cargo.toml` |
+| `shardcache-py` | `0.12.1` | Apache-2.0 | `crates/shardcache-py/Cargo.toml` |
+| `shardcache-runtime` | `0.12.1` | Apache-2.0 | `crates/shardcache-runtime/Cargo.toml` |
+| `shardcache` | `0.12.1` | Apache-2.0 | `crates/shardcache/Cargo.toml` |
+| `shardmap` | `0.12.1` | Apache-2.0 | `crates/shardmap/Cargo.toml` |
 
 ## Third-Party Packages (378)
 
@@ -238,7 +238,7 @@ OpenSSL-backed Rustls provider.
 | `parking_lot` | `0.12.5` | MIT OR Apache-2.0 | crates.io |
 | `pem` | `3.0.6` | MIT | crates.io |
 | `percent-encoding` | `2.3.2` | MIT OR Apache-2.0 | crates.io |
-| `pin-project-lite` | `0.2.17` | Apache-2.0 OR MIT | crates.io |
+| `pin-project-lite` | `0.2.19` | Apache-2.0 OR MIT | crates.io |
 | `pin-utils` | `0.1.0` | MIT OR Apache-2.0 | crates.io |
 | `pkg-config` | `0.3.33` | MIT OR Apache-2.0 | crates.io |
 | `portable-atomic` | `1.13.1` | Apache-2.0 OR MIT | crates.io |
