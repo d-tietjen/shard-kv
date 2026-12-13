@@ -48,11 +48,11 @@ this repository for now.
 
 ## Quick Starts
 
-Embedded `shardmap`:
+For the embedded `shardmap` package after publication, use this dependency.
 
 ```toml
 [dependencies]
-shardmap = "0.10.0"
+shardmap = "0.12.1"
 ```
 
 ```rust
@@ -186,4 +186,5 @@ optional metadata argument.
 The opt-in Linux `shardmap/succession` profile retains one bounded byte cache
 across a coordinated process replacement. It requires handoff-capable backing
 from startup; it does not import an existing heap cache or independently transfer
-TLS/SQL state. See [the API and coordinator contract](crates/shardmap/README.md#same-host-service-succession-opt-in).
+TLS/SQL state. Try [a typed upgrade from the archives](crates/shardmap/README.md#try-a-typed-upgrade-from-the-package)
+with commit, abort and refusal. See [the API and coordinator contract](crates/shardmap/README.md#same-host-service-succession-opt-in).

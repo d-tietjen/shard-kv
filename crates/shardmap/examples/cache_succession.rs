@@ -22,6 +22,8 @@ const INTERFACE: &str = match option_env!("SHARDMAP_DEMO_INTERFACE") {
 };
 const OPERATION: Operation = Operation([7; 16]);
 const N: usize = 100_000;
+const INHERITED_TTL: Duration = Duration::from_secs(3);
+const NEW_TTL: Duration = Duration::from_secs(1);
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 fn bench(cache: &Cache) -> Result<Value> {
@@ -129,6 +131,18 @@ fn accept_peer(listener: &UnixListener, expected: Peer) -> Result<(UnixStream, u
         }
     }
 }
+fn inherited_deadline(cache: &Cache) -> Result<u64> {
+    let mut expiry = None;
+    cache.visit_prefix(b"expires", |key, _, deadline| {
+        if key != b"expires" {
+            return true;
+        }
+        expiry = deadline;
+        false
+    });
+    expiry.ok_or_else(|| "missing live deadline for inherited entry".into())
+}
+
 fn owner(dir: &Path, mode: &str) -> Result<()> {
     let listener = UnixListener::bind(dir.join("control.sock"))?;
     let memory_policy = if matches!(mode, "locked" | "lock-denied") {
@@ -146,7 +160,6 @@ fn owner(dir: &Path, mode: &str) -> Result<()> {
         memory_policy,
     )?;
     cache.insert(b"key", &[42; 64], None)?;
-    cache.insert(b"expires", b"ttl", Some(Duration::from_secs(1)))?;
     let timings = bench(&cache)?;
     let heap_baseline = baseline();
     let value = cache.get(b"key")?.ok_or("value")?;
@@ -176,6 +189,10 @@ fn owner(dir: &Path, mode: &str) -> Result<()> {
         assert!(rejected > 0);
     }
     socket(&stream)?;
+    // Exclude benchmarking and supervisor launch latency from the live TTL.
+    // Keep a real expiring entry through prepare, activation and owner exit.
+    cache.insert(b"expires", b"ttl", Some(INHERITED_TTL))?;
+    let expiry_ms = inherited_deadline(&cache)?;
     let mapping_base = cache.mapping_address();
     let start = Instant::now();
     let mut prepared = cache.prepare(OPERATION, recipient, Duration::from_secs(2))?;
@@ -241,6 +258,7 @@ fn owner(dir: &Path, mode: &str) -> Result<()> {
         serde_json::to_vec_pretty(&json!({
             "interface": INTERFACE, "peer": Peer::current(), "backing": backing, "receipt": receipt,
             "mapping_base": mapping_base, "slot_offset": slot, "value_offset": payload,
+            "expiry_ms": expiry_ms,
             "arena_sha256_before_attach": hash, "prepare_ns": prepare_ns, "ready_pause_ns": prepared_ns,
             "decision_pause_ns": start.elapsed().as_nanos(), "operations": timings, "heap_baseline": heap_baseline,
             "rss_kib": rss_kib()?, "mode": mode, "old_access_closed": mode != "abort"
@@ -381,6 +399,12 @@ fn successor(dir: &Path, old: Peer, mode: &str, pair: Option<QualifiedBuildPair>
                     .ok_or("live inherited TTL after A exit")?,
                 b"ttl"
             );
+            let expiry_ms = inherited_deadline(&cache)?;
+            // The pinned Format 4 predecessor predates the deadline field.
+            if pair.is_none() {
+                let owner: Value = serde_json::from_slice(&std::fs::read(dir.join("owner.json"))?)?;
+                assert_eq!(owner["expiry_ms"].as_u64(), Some(expiry_ms));
+            }
             let v = cache.get(b"key")?.ok_or("retained value")?;
             assert_eq!(&*v, &[42; 64]);
             let (slot, payload) = cache.value_offsets(&v)?;
@@ -402,11 +426,15 @@ fn successor(dir: &Path, old: Peer, mode: &str, pair: Option<QualifiedBuildPair>
                 &*cache.get(b"new-interface")?.ok_or("new value")?,
                 INTERFACE.as_bytes()
             );
-            cache.insert(b"new-expiry", b"ttl", Some(Duration::from_secs(1)))?;
+            cache.insert(b"new-expiry", b"ttl", Some(NEW_TTL))?;
             assert_eq!(&*cache.get(b"new-expiry")?.ok_or("new TTL")?, b"ttl");
-            std::thread::sleep(Duration::from_millis(1100));
-            assert!(cache.get(b"expires")?.is_none());
+            std::thread::sleep(NEW_TTL + Duration::from_millis(100));
             assert!(cache.get(b"new-expiry")?.is_none());
+            // The pinned predecessor uses a one-second TTL and is already due.
+            if pair.is_none() {
+                std::thread::sleep(INHERITED_TTL - NEW_TTL);
+            }
+            assert!(cache.get(b"expires")?.is_none());
             let cache = if pair.is_some() {
                 let worker = cache.clone();
                 let refusal = cache
@@ -424,7 +452,8 @@ fn successor(dir: &Path, old: Peer, mode: &str, pair: Option<QualifiedBuildPair>
                 cache
             };
             extra = json!({"old_process_exited": true, "slot_offset": slot, "value_offset": payload,
-                "new_value": INTERFACE, "ttl_preserved": true, "crud_after_A_exit": true,
+                "new_value": INTERFACE, "ttl_preserved": true, "expiry_ms": expiry_ms,
+                "crud_after_A_exit": true,
                 "foreign_reprepare_refused": pair.is_some(), "operations_after_A_exit": bench(&cache)?});
         }
         0 => {

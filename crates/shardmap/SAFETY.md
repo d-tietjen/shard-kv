@@ -140,6 +140,11 @@ The receipt authenticates the creator's build digest. The successor checks its
 own digest locally. It refuses to prepare inherited backing for another transfer.
 `MAP_FIXED_NOREPLACE` never overwrites existing mappings; there is no relocation.
 
+The included `retained_upgrade` example calls `Staged::receive` only after
+authenticating the child it spawned from the same executable. The private
+socket connects two protected peers. The source has consumed its sole
+handle and cannot resume unless the successor discards staging and aborts.
+
 Each region honors hashbrown's requested allocation size/alignment. Capacity is
 reserved before exposure, with live quota at most half the table's insertion
 capacity, allowing tombstone cleanup in place during deletion churn. Payload/free

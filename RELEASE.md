@@ -63,8 +63,15 @@ release policy explicitly call for it.
 Choose an unpublished package version and require that version of the internal
 dependencies that provide the release's features. Before the registry handoff,
 `./scripts/check-publish-artifacts.sh` validates the archives and consumers with
-temporary local patches for both `shardmap` and `shardcache-client-rs`. These
-patches do not publish either dependency. Each ordinary publish dry run below
+temporary Cargo patches. Packaging uses the locked workspace. The external
+consumers and server resolve the new versions from unpacked archives. The
+[typed upgrade example](crates/shardmap/README.md#try-a-typed-upgrade-from-the-package)
+exercises commit, abort and profile refusal on 64-bit Linux.
+
+Run the check from a clean release revision. Record its commit, Rust version
+and the three printed SHA-256 digests in publication order. Keep the matching
+`.crate` files from `$CARGO_TARGET_DIR/package` (by default `target/package`).
+The check leaves the registry unchanged. Each ordinary publish dry run below
 requires its dependencies to have reached the crates.io index in this order.
 
 ```bash

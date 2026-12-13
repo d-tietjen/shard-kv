@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.12.1 - Unreleased
+
+### Changed
+
+- Verify the 64-bit Linux typed cache example as an independent application
+  from the packaged crates, including a live expiry across process exit,
+  continued writes, cancellation and incompatible profile refusal. Document
+  which data survives and how to rebuild local state (EDEN-4450).
+
 ## 0.12.0 - Unreleased
 
 ### Added
